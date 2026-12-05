@@ -838,7 +838,10 @@ def _subst_path(url: str, params: dict) -> tuple[str, set]:
         v = params.get(k)
         if v not in (None, ""):
             consumed.add(k)
-            return quote(str(v), safe="")
+            # ':' and '@' are allowed in a path segment (RFC 3986, pchar) and stay unencoded: some
+            # servers reject 2026-11-01T00%3A00%3A00Z. '/' is still encoded so a value cannot
+            # change the path structure.
+            return quote(str(v), safe=":@")
         return m.group(0)
 
     return _PATH_PARAM.sub(_rep, url), consumed
@@ -3249,6 +3252,149 @@ def run_recipe(ep: dict, auth: dict, params: dict, api_key: str | None = None,
     ep, auth = copy.deepcopy((ep, auth))
     origin = _authorize_http_step(ep, auth, api_key)
     return _run_recipe(ep, auth, params, api_key, proxy_url, origin)
+
+
+# Bulk mode (2026-12-04): a whole dataset to disk for a product loader (Aidenix SEC Form D: four
+# tables of six from one quarterly zip). Answer mode keeps its ceilings (256 MB body, 200k rows,
+# largest archive member); this mode parses nothing, so row ceilings do not apply. Its own
+# ceilings guard only against runaway: the operator may raise them, a recipe may only narrow.
+DEFAULT_DOWNLOAD_CAP_MB = 20480.0
+DEFAULT_DOWNLOAD_DEADLINE_S = 3600.0
+
+
+def download_recipe(ep: dict, auth: dict, params: dict, dest_dir: str,
+                    api_key: str | None = None, proxy_url: str | None = None,
+                    members: list[str] | None = None) -> dict[str, Any]:
+    """Bulk mode: stream the endpoint's raw body to `dest_dir` and, for a zip, extract the
+    members named by `members` (or `ep.archive_members`): glob patterns over member names,
+    case-insensitive, `["*"]` — all. Nothing is parsed; the product reads the files itself.
+
+    Returns {"files": [{"name", "path", "size", "sha256", "member"?}], "archive": {…} | None,
+    "url", "status", "bytes", "fetched_at"}; a non-2xx answer returns {"error", "status", "files": []}
+    and writes nothing. Same address/redirect/credential guards as `run_recipe`."""
+    import copy
+    ep, auth = copy.deepcopy((ep, auth))
+    origin = _authorize_http_step(ep, auth, api_key)
+    return _download_recipe(ep, auth, params, dest_dir, api_key, proxy_url, origin, members)
+
+
+def _download_recipe(ep: dict, auth: dict, params: dict, dest_dir: str, api_key: str | None,
+                     proxy_url: str | None, credential_origin: tuple | None,
+                     members: list[str] | None) -> dict[str, Any]:
+    import os as _os
+    if _uses_credentials(ep, auth, api_key) and credential_origin is None:
+        raise ValueError("Credential requests require a valid Atlas step signature")
+    if credential_origin is not None and ep.get("tls_insecure"):
+        raise ValueError("Credential requests require verified HTTPS")
+    if auth.get("login_url") or ep.get("fanout") or "alternatives" in ep:
+        raise ValueError("download mode supports a single HTTP(S) request")
+    if auth.get("env") and not api_key:
+        api_key = _os.environ.get(auth["env"], "")
+        if not api_key:
+            raise ValueError(f"endpoint requires {auth['env']} env var")
+    url, args, _rp, _pg, timeout = prepare_call(ep, params, auth, api_key)
+    _check_credential_origin(url, credential_origin)
+    unfilled = _unfilled_result(url, ep, params, args)
+    if unfilled:
+        return unfilled
+    if urlsplit(url).scheme.lower() not in ("http", "https"):
+        raise ValueError("download mode supports HTTP(S) only")
+    if proxy_url is None and ep.get("needs_proxy"):
+        proxy_url = _os.environ.get("ATLAS_PROXY_URL") or None
+    cap = max(1, int(_local_ceiling("ATLAS_DOWNLOAD_CAP_MB", DEFAULT_DOWNLOAD_CAP_MB,
+                                    ep.get("download_cap_mb")) * 1024 * 1024))
+    deadline = max(1.0, _local_ceiling("ATLAS_DOWNLOAD_DEADLINE_S", DEFAULT_DOWNLOAD_DEADLINE_S,
+                                       ep.get("download_deadline_s")))
+    patterns = list(members if members is not None else (ep.get("archive_members") or []))
+    dest = _os.path.abspath(dest_dir)
+    _os.makedirs(dest, exist_ok=True)
+
+    def work():
+        import hashlib
+        post = (ep.get("method") or "GET").upper() == "POST"
+        with httpx.Client(timeout=timeout, headers=_headers(ep, auth, api_key), proxy=proxy_url,
+                          event_hooks=_address_hooks(proxy_url, credential_origin=credential_origin),
+                          follow_redirects=True, verify=not ep.get("tls_insecure")) as c:
+            req = (_stream_sync(c, "POST", url, **_post_kwargs(ep, args)) if post
+                   else _stream_sync(c, "GET", url, params=args))
+            with req as r:
+                if not r.is_success:
+                    return {"error": f"HTTP {r.status_code}", "status": r.status_code, "files": []}
+                final_url = str(r.url)
+                name = _safe_file_name(urlsplit(final_url).path.rsplit("/", 1)[-1]) or "download.bin"
+                path = _os.path.join(dest, name)
+                part = path + ".part"
+                digest, size = hashlib.sha256(), 0
+                try:
+                    with open(part, "wb") as out:
+                        for chunk in r.iter_raw(_CHUNK) if _is_archive_name(name) else r.iter_bytes(_CHUNK):
+                            size += len(chunk)
+                            if size > cap:
+                                raise ResourceLimitError("Download exceeds the byte limit")
+                            digest.update(chunk)
+                            out.write(chunk)
+                    _os.replace(part, path)
+                except BaseException:
+                    if _os.path.exists(part):
+                        _os.remove(part)
+                    raise
+                status = r.status_code
+        archive = {"name": name, "path": path, "size": size, "sha256": digest.hexdigest()}
+        files = _extract_members(path, dest, patterns, cap) if patterns else [archive]
+        return {"files": files, "archive": archive if patterns else None, "url": final_url,
+                "status": status, "bytes": size, "fetched_at": _now_iso()}
+
+    return _sync_deadline_call(work, deadline)
+
+
+def _safe_file_name(name: str) -> str:
+    """Basename only, no path separators or leading dots: the server must not choose where to write."""
+    from urllib.parse import unquote
+    name = unquote(name or "").replace("\\", "/").rsplit("/", 1)[-1].strip().lstrip(".")
+    return re.sub(r"[^\w.\-]+", "_", name)[:200]
+
+
+def _is_archive_name(name: str) -> bool:
+    """Archive files are written byte for byte: httpx must not undo a `.gz` served with
+    Content-Encoding: gzip, or the saved file would no longer match its name."""
+    return name.lower().endswith((".zip", ".gz", ".tgz", ".bz2", ".xz", ".zst", ".7z", ".tar"))
+
+
+def _extract_members(path: str, dest: str, patterns: list[str], cap: int) -> list[dict]:
+    """Zip members matching `patterns` → files beside the archive (basename only, zip-slip safe)."""
+    import fnmatch
+    import hashlib
+    import os as _os
+    if not zipfile.is_zipfile(path):
+        raise ValueError("archive_members given, but the downloaded file is not a zip")
+    pats = [p.lower() for p in patterns]
+    out, total, seen = [], 0, set()
+    with zipfile.ZipFile(path) as zf:
+        for info in zf.infolist():
+            if info.is_dir():
+                continue
+            full, base = info.filename.lower(), info.filename.rsplit("/", 1)[-1].lower()
+            if not any(fnmatch.fnmatchcase(full, p) or fnmatch.fnmatchcase(base, p) for p in pats):
+                continue
+            name = _safe_file_name(info.filename)
+            if not name or name in seen:
+                raise ValueError(f"archive member name collides after flattening: {info.filename}")
+            seen.add(name)
+            target = _os.path.join(dest, name)
+            digest, size = hashlib.sha256(), 0
+            with zf.open(info) as src, open(target, "wb") as dst:
+                for chunk in iter(lambda: src.read(_CHUNK), b""):
+                    size += len(chunk)
+                    total += len(chunk)
+                    if total > cap:
+                        raise ResourceLimitError("Archive exceeds the unpacked byte limit")
+                    digest.update(chunk)
+                    dst.write(chunk)
+            out.append({"name": name, "path": target, "size": size, "sha256": digest.hexdigest(),
+                        "member": info.filename})
+    if not out:
+        raise ValueError(f"no archive member matches {patterns}")
+    return out
 
 
 def _run_recipe(ep: dict, auth: dict, params: dict, api_key: str | None = None,
