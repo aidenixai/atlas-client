@@ -5,6 +5,8 @@ recipes on your machine, with your own credentials. Data goes from the source st
 
 ``run_recipe(ep, auth, params)``     — run one source endpoint.
 ``run_chain_recipe(recipe, seed)``   — run a multi-step chain recipe (no LLM, deterministic).
+``download_recipe(ep, auth, params, dest_dir)`` — save a whole dataset to disk; tables from a zip
+                                       are picked by `ep.archive_members` (no row cap).
 ``run_with_fallback(attempts, ...)`` — try a route step and its alternates until one returns data.
 ``search(task)``                    — ask atlas.aidenix.com which chain answers a task (your API key).
 ``fetch(id, seed)``                  — get a chain recipe from atlas.aidenix.com with your API key
@@ -13,10 +15,10 @@ recipes on your machine, with your own credentials. Data goes from the source st
 from __future__ import annotations
 
 from . import _recipe_runtime  # noqa: F401 — chain bootstraps import the runtime under this name
-from ._recipe_runtime import (attempt_outcome, attempts_from_payload, run_chain_recipe, run_recipe,
+from ._recipe_runtime import (attempt_outcome, attempts_from_payload, download_recipe, run_chain_recipe, run_recipe,
                               run_with_fallback, seed_seen, seed_values_of)
 
-__version__ = "0.9.5"
+__version__ = "0.10.0"
 
 DEFAULT_PUBLIC_URL = "https://atlas.aidenix.com"
 
@@ -135,5 +137,5 @@ def fetch(id_: str, seed: dict | None = None, api_url: str | None = None, *,
     return out
 
 
-__all__ = ["run_recipe", "run_chain_recipe", "run_with_fallback", "attempts_from_payload", "attempt_outcome",
+__all__ = ["run_recipe", "download_recipe", "run_chain_recipe", "run_with_fallback", "attempts_from_payload", "attempt_outcome",
            "seed_values_of", "seed_seen", "search", "fetch"]
